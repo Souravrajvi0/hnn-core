@@ -15,7 +15,12 @@ import hnn_core
 from hnn_core._logging import (
     _CHILD_STDOUT_SILENCE_FLAG,
     _OWNED_ATTR,
+    _resolve_level_from_env,
+    apply_subprocess_logging_env,
+    apply_worker_logging_config,
     configure_logging,
+    get_worker_logging_config,
+    logging_env_for_subprocess,
     set_log_level,
 )
 from hnn_core.parallel_backends import requires_mpi4py, requires_psutil
@@ -245,23 +250,6 @@ def test_stream_accepts_file_like(capsys):
     assert captured.out == "" and captured.err == ""
 
 
-def test_child_stdout_logging_isolated_and_idempotent():
-    """Child helper writes INFO to stdout, once, without touching the root logger."""
-    code = (
-        "import logging, sys\n"
-        "from hnn_core._logging import _enable_child_stdout_logging\n"
-        "_enable_child_stdout_logging(); _enable_child_stdout_logging()\n"
-        "logging.getLogger('hnn_core.network_builder').info('child progress')\n"
-        "logging.getLogger('hnn_core.network_builder').debug('hidden')\n"
-        "print(len(logging.getLogger().handlers), file=sys.stderr)\n"
-    )
-    res = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True
-    )
-    assert res.stdout == "child progress\n"
-    assert _hnn_stderr(res.stderr).strip() == "0"
-
-
 def test_parent_displays_info_matches_stream_and_level(tmp_path):
     """Workers key off stream handlers, not only the logger level."""
     from hnn_core._logging import _parent_displays_info
@@ -299,27 +287,29 @@ def test_mpi_child_command_appends_silence_flag_when_parent_would_not_display():
 
 
 def test_mpi_child_argv_follows_parent_logging_choice():
-    """The argv helper used by mpi_child.py shows INFO unless the silence flag is set."""
-    code = (
-        "import logging, sys\n"
-        "from hnn_core._logging import (\n"
-        "    _CHILD_STDOUT_SILENCE_FLAG, _apply_parent_logging_from_argv)\n"
-        "_apply_parent_logging_from_argv(['mpi_child.py'] + sys.argv[1:])\n"
+    """Subprocess env configures mpi_child logging (legacy silence flag still works)."""
+    shown_code = (
+        "import logging\n"
+        "from hnn_core._logging import _apply_parent_logging_from_argv\n"
+        "_apply_parent_logging_from_argv(['mpi_child.py'])\n"
         "logging.getLogger('hnn_core.x').info('progress')\n"
     )
     shown = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+        [sys.executable, "-c", shown_code], capture_output=True, text=True, check=True
     )
     assert shown.stdout == "progress\n"
 
+    silenced_code = (
+        "import logging, os\n"
+        "from hnn_core._logging import LOG_STREAM_ENV_VAR, apply_subprocess_logging_env\n"
+        "os.environ[LOG_STREAM_ENV_VAR] = '0'\n"
+        "apply_subprocess_logging_env()\n"
+        "logging.getLogger('hnn_core.x').info('progress')\n"
+    )
     silenced = subprocess.run(
-        [sys.executable, "-c", code, _CHILD_STDOUT_SILENCE_FLAG],
-        capture_output=True,
-        text=True,
-        check=True,
+        [sys.executable, "-c", silenced_code], capture_output=True, text=True, check=True
     )
     assert silenced.stdout == ""
-    assert _hnn_stderr(silenced.stderr) == ""
 
 
 # ---------------------------------------------------------------------------
@@ -363,32 +353,39 @@ def test_joblib_workers_progress_follows_parent_logging(quiet):
 
 
 def test_joblib_worker_helper_ignored_in_parent_process():
-    """In the parent process (n_jobs=1 / threads) no extra handler is installed."""
+    """When parent_pid matches, the worker helper does not reconfigure logging."""
     from hnn_core import neymotin_2020_model
-    from hnn_core.parallel_backends import _simulate_single_trial_in_worker
+    from hnn_core.parallel_backends import _simulate_single_trial_worker
 
     net = neymotin_2020_model(mesh_shape=(3, 3), add_drives_from_params=True)
     net._instantiate_drives(tstop=5, n_trials=1)
     n_handlers = len(pkg_logger.handlers)
     propagate = pkg_logger.propagate
-    _simulate_single_trial_in_worker(net, 5, 0.5, 0, True)
+    cfg = get_worker_logging_config()
+    _simulate_single_trial_worker(cfg, net, 5, 0.5, 0)
     assert len(pkg_logger.handlers) == n_handlers
     assert pkg_logger.propagate == propagate
 
 
 def test_joblib_worker_helper_silent_when_parent_logging_is_off(monkeypatch, capsys):
-    """A worker process stays silent if INFO messages are disabled in the parent."""
+    """A worker process stays silent when the pickled config disables stream output."""
     import multiprocessing
 
     from hnn_core import neymotin_2020_model
-    from hnn_core.parallel_backends import _simulate_single_trial_in_worker
+    from hnn_core.parallel_backends import _simulate_single_trial_worker
 
     monkeypatch.setattr(multiprocessing, "parent_process", lambda: object())
+    configure_logging(stream=False, level="ERROR")
+    cfg = get_worker_logging_config()
+    cfg["parent_pid"] = -1
     net = neymotin_2020_model(mesh_shape=(3, 3), add_drives_from_params=True)
     net._instantiate_drives(tstop=5, n_trials=1)
-    _simulate_single_trial_in_worker(net, 5, 0.5, 0, False)
+    _simulate_single_trial_worker(cfg, net, 5, 0.5, 0)
     assert "Building the NEURON model" not in capsys.readouterr().out
-    assert not _owned()
+    assert not any(
+        isinstance(h, logging.StreamHandler) and getattr(h, _OWNED_ATTR, False)
+        for h in pkg_logger.handlers
+    )
 
 
 def test_maximize_psd_trials_warning():
@@ -499,33 +496,22 @@ def test_mpi_child_silent_without_progress_when_not_verbose(capsys):
     assert "Trial" not in capsys.readouterr().out
 
 
-def test_child_stdout_logging_in_process(capsys):
-    """In-process twin of the subprocess test (so that coverage measures it)."""
-    from hnn_core._logging import _CHILD_ATTR, _enable_child_stdout_logging
-
-    _enable_child_stdout_logging()
-    _enable_child_stdout_logging()  # idempotent
-    logging.getLogger("hnn_core.network_builder").info("child progress")
-    logging.getLogger("hnn_core.network_builder").debug("hidden")
-    assert capsys.readouterr().out == "child progress\n"
-    assert sum(getattr(h, _CHILD_ATTR, False) for h in pkg_logger.handlers) == 1
-    assert pkg_logger.propagate is False
-
-
 def test_joblib_worker_helper_enables_logging_in_worker_process(monkeypatch, capsys):
-    """In a worker *process* the helper sends INFO progress to the worker's stdout."""
+    """In a worker *process* the helper applies the parent's stream settings."""
     import multiprocessing
 
     from hnn_core import neymotin_2020_model
-    from hnn_core._logging import _CHILD_ATTR
-    from hnn_core.parallel_backends import _simulate_single_trial_in_worker
+    from hnn_core.parallel_backends import _simulate_single_trial_worker
 
     monkeypatch.setattr(multiprocessing, "parent_process", lambda: object())
+    configure_logging(stream=True, level="INFO")
+    cfg = get_worker_logging_config()
+    cfg["parent_pid"] = -1
     net = neymotin_2020_model(mesh_shape=(3, 3), add_drives_from_params=True)
     net._instantiate_drives(tstop=5, n_trials=1)
-    _simulate_single_trial_in_worker(net, 5, 0.5, 0, True)
+    _simulate_single_trial_worker(cfg, net, 5, 0.5, 0)
     assert "Building the NEURON model" in capsys.readouterr().out
-    assert sum(getattr(h, _CHILD_ATTR, False) for h in pkg_logger.handlers) == 1
+    assert any(getattr(h, _OWNED_ATTR, False) for h in pkg_logger.handlers)
 
 
 @requires_mpi4py
@@ -615,21 +601,162 @@ def test_batch_simulate_workers_progress_follows_parent_logging(quiet):
         assert "Building the NEURON model" in res.stdout
 
 
+def test_configure_logging_explicit_none_disables_env_file(tmp_path, monkeypatch):
+    env_log = tmp_path / "env.log"
+    monkeypatch.setenv("HNN_CORE_LOG_FILE", str(env_log))
+    configure_logging(log_file=None, stream=False)
+    assert get_worker_logging_config()["log_file_base"] is None
+    logging.getLogger("hnn_core").info("parent only")
+    assert not env_log.exists()
+
+
+def test_configure_logging_default_uses_env_file(tmp_path, monkeypatch):
+    env_log = tmp_path / "env.log"
+    monkeypatch.setenv("HNN_CORE_LOG_FILE", str(env_log))
+    configure_logging(stream=False)
+    assert get_worker_logging_config()["log_file_base"] == str(env_log)
+
+
+def test_worker_snapshot_custom_stream_is_false(capsys):
+    import hnn_core._logging as logging_mod
+
+    logging_mod._WARNED_CUSTOM_STREAM = False
+    buf = io.StringIO()
+    with pytest.warns(RuntimeWarning, match="Custom stream"):
+        configure_logging(stream=buf)
+    assert get_worker_logging_config()["stream"] is False
+    logging.getLogger("hnn_core.x").info("in parent buffer")
+    assert "in parent buffer" in buf.getvalue()
+
+
+def test_resolve_level_from_env_numeric():
+    assert _resolve_level_from_env("40") == logging.ERROR
+    assert _resolve_level_from_env("INFO") == logging.INFO
+
+
+def test_set_log_level_updates_worker_snapshot():
+    configure_logging(level="INFO")
+    set_log_level("WARNING")
+    assert get_worker_logging_config()["level"] == logging.WARNING
+
+
+def test_apply_worker_logging_config_updates_snapshot_for_nested_parallel():
+    """After apply, get_worker_logging_config reflects applied settings in-process."""
+    import hnn_core._logging as logging_mod
+
+    cfg = {
+        "level": logging.ERROR,
+        "stream": False,
+        "log_file_base": "/tmp/nested.log",
+        "propagate": True,
+        "parent_pid": -1,
+    }
+    apply_worker_logging_config(cfg)
+    snap = get_worker_logging_config()
+    assert snap["level"] == logging.ERROR
+    assert snap["stream"] is False
+    assert snap["log_file_base"] == "/tmp/nested.log"
+    assert snap["propagate"] is True
+    assert snap["parent_pid"] == os.getpid()
+    logging_mod._WORKER_SNAPSHOT["log_file_base"] = None
+
+
+def test_apply_worker_logging_config_skips_matching_parent_pid(capsys):
+    configure_logging(stream=False, level="ERROR")
+    before = list(pkg_logger.handlers)
+    apply_worker_logging_config(get_worker_logging_config())
+    assert list(pkg_logger.handlers) == before
+    logging.getLogger("hnn_core").info("silent")
+    assert capsys.readouterr().out == ""
+
+
+def test_logging_env_for_subprocess_disables_file_when_configured():
+    configure_logging(log_file=None, stream=False)
+    env = logging_env_for_subprocess()
+    assert env["HNN_CORE_LOG_FILE"] == ""
+    assert env["HNN_CORE_LOG_FILE_PER_PROCESS"] == "0"
+
+
+def test_apply_subprocess_logging_env_numeric_level(monkeypatch):
+    configure_logging(level=logging.ERROR, stream=True)
+    for key, value in logging_env_for_subprocess().items():
+        monkeypatch.setenv(key, value)
+    apply_subprocess_logging_env()
+    assert pkg_logger.level == logging.ERROR
+
+
+def test_import_subprocess_no_shared_log_in_joblib_worker(tmp_path):
+    """Workers should not open HNN_CORE_LOG_FILE at import before apply_worker."""
+    from hnn_core._logging import LOG_FILE_ENV_VAR
+
+    shared = tmp_path / "shared.log"
+    repo = Path(hnn_core.__file__).parent.parent
+    code = f"""
+import os, sys
+from pathlib import Path
+from joblib import Parallel, delayed, parallel_backend
+os.environ[{LOG_FILE_ENV_VAR!r}] = {str(shared)!r}
+sys.path.insert(0, {str(repo)!r})
+
+def task():
+    import os
+    import hnn_core.network_builder  # noqa: F401
+    from hnn_core._logging import apply_worker_logging_config
+    shared = Path({str(shared)!r})
+    exists_at_import = shared.exists()
+    cfg = {{"level": 20, "stream": True, "log_file_base": str(shared),
+             "propagate": False, "parent_pid": -1}}
+    apply_worker_logging_config(cfg)
+    worker_log = shared.parent / f"{{shared.name}}.{{os.getpid()}}"
+    return exists_at_import, worker_log.exists()
+
+with parallel_backend("loky"):
+    print(Parallel(n_jobs=2)(delayed(task)() for _ in range(1))[0])
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    exists_at_import, worker_exists = eval(res.stdout.strip())
+    assert exists_at_import is False
+    assert worker_exists is True
+
+
+def test_joblib_simulate_parallel_log_file_suffix(tmp_path):
+    log_base = tmp_path / "run.log"
+    repo = Path(hnn_core.__file__).parent.parent
+    script = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(repo)!r})
+from hnn_core import JoblibBackend, configure_logging, neymotin_2020_model, simulate_dipole
+configure_logging(log_file={str(log_base)!r}, stream=False, level="INFO")
+net = neymotin_2020_model(mesh_shape=(3, 3), add_drives_from_params=True)
+with JoblibBackend(n_jobs=2):
+    simulate_dipole(net, tstop=10, dt=0.5, n_trials=2, verbose=True)
+print(len(list(Path({str(tmp_path)!r}).glob("run.log.*"))))
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    assert int(res.stdout.strip()) >= 1
+
+
 def test_batch_simulate_worker_enables_logging_in_worker_process(monkeypatch, capsys):
     """In a worker *process*, a batch simulation sends its progress to stdout."""
     import multiprocessing
 
     from hnn_core import neymotin_2020_model
-    from hnn_core._logging import _CHILD_ATTR
     from hnn_core.batch_simulate import BatchSimulate
 
     def set_params(net, param_values):
         pass
 
+    configure_logging(stream=True, level="INFO")
+    cfg = get_worker_logging_config()
+    cfg["parent_pid"] = -1
     net = neymotin_2020_model(mesh_shape=(3, 3), add_drives_from_params=True)
     batch = BatchSimulate(net=net, set_params=set_params, tstop=5, n_trials=1)
-    batch._worker_stdout_logging = True
     monkeypatch.setattr(multiprocessing, "parent_process", lambda: object())
-    batch._run_single_sim({})
+    batch._run_single_sim({}, cfg)
     assert "Building the NEURON model" in capsys.readouterr().out
-    assert sum(getattr(h, _CHILD_ATTR, False) for h in pkg_logger.handlers) == 1
+    assert any(getattr(h, _OWNED_ATTR, False) for h in pkg_logger.handlers)

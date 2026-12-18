@@ -81,11 +81,13 @@ merged into `master`! Use `git log` instead and cross-reference instead. -->
   (`configure_logging(stream=False)`), or to also write them to a log file
   (`HNN_CORE_LOG_FILE` is read at import as well as by `configure_logging()`). When your
   application configures the root logger and wants to receive the messages there, pass
-  `propagate=True`. Output of MPI child processes and of `JoblibBackend` and
-  `BatchSimulate` worker processes (`n_jobs > 1`) is written to `stdout` as before, and
-  follows whether the parent would display INFO on a stream: raising the level
-  (`configure_logging(level="WARNING")`) or `configure_logging(stream=False)` keeps
-  those workers quiet too,
+  `propagate=True`. Parallel workers (`JoblibBackend` with `n_jobs > 1`,
+  `BatchSimulate`, and MPI children) receive the parent's logging level, stream, and
+  file settings via a captured configuration at dispatch time (MPI via environment
+  variables at subprocess start). Passing ``log_file=None`` to
+  `configure_logging()` disables file logging even when `HNN_CORE_LOG_FILE` is set.
+  Log files in parallel use one append-only file per process,
+  ``<path>.<pid>``, not a single shared file across workers,
   by [Sourav Rajvi][] in {gh}`1381`.
 
 - Warnings that users are expected to act on (`maxiter`

@@ -6,13 +6,12 @@
 #          Mainak Jas <mjas@mgh.harvard.edu>
 
 import logging
-import multiprocessing
 from itertools import product
 from pathlib import Path
 import numpy as np
 from joblib import Parallel, delayed, parallel_config
 
-from ._logging import _configure_child_logging, _parent_displays_info
+from ._logging import apply_worker_logging_config, get_worker_logging_config
 from .network import Network
 from .externals.mne import _validate_type, _check_option
 from .dipole import simulate_dipole
@@ -312,16 +311,15 @@ class BatchSimulate(object):
             "backend", backend, ["loky", "threading", "multiprocessing", "dask"]
         )
 
-        # Worker processes do not share our logging configuration. Let them write
-        # progress to inherited stdout only if this process would display INFO.
-        self._worker_stdout_logging = _parent_displays_info()
+        log_cfg = get_worker_logging_config()
         with parallel_config(backend=backend):
             res = Parallel(n_jobs=n_jobs)(
-                delayed(self._run_single_sim)(params) for params in param_combinations
+                delayed(self._run_single_sim)(params, log_cfg)
+                for params in param_combinations
             )
         return res
 
-    def _run_single_sim(self, param_values):
+    def _run_single_sim(self, param_values, logging_config=None):
         """Run a single simulation.
 
         Parameters
@@ -339,9 +337,7 @@ class BatchSimulate(object):
             - `param_values`: The parameter values used for the simulation.
         """
 
-        # Only has an effect in a worker *process*, never in the parent or in threads.
-        if multiprocessing.parent_process() is not None:
-            _configure_child_logging(self._worker_stdout_logging)
+        apply_worker_logging_config(logging_config)
 
         net = self.net.copy()
         self.set_params(net, param_values)
